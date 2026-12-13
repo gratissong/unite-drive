@@ -81,6 +81,11 @@ real stylesheet) and `App.css` / `index.css`.
 
 - Runtime data lives in `%APPDATA%\unite-drive\`: `sync.sqlite` (manifest + the
   operation queue), `sync-settings.json`, and `tokens/`.
+- A development run (`npm run desktop`) uses `%APPDATA%\unite-drive-dev\` and
+  never registers a login item. The two builds must not share a userData
+  directory: a stray dev instance would otherwise hold the installed app's
+  single-instance lock and its `sync.sqlite`, making the packaged app exit
+  silently on launch.
 - The app runs as a **tray app**. Before editing that database or reinstalling,
   stop every `Unite Drive` process. Install the built NSIS package silently with
   `/S`.
