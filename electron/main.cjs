@@ -21,6 +21,33 @@ const { scanSimilarGroups } = require('./similar-scanner.cjs')
 
 const oauthCredentialKey = '__google_oauth_desktop_client__'
 
+// A development run must never share the single-instance lock, SQLite
+// database, or encryption state with the installed app. Sharing them lets a
+// stray `npm run desktop` instance silently block the packaged build from
+// starting: no window, no tray, no error.
+if (!app.isPackaged) {
+  app.setPath('userData', path.join(app.getPath('appData'), 'unite-drive-dev'))
+}
+
+function logLine(message) {
+  const line = `${new Date().toISOString()} ${message}`
+  try {
+    fs.appendFileSync(path.join(app.getPath('userData'), 'unite-drive.log'), `${line}\n`)
+  } catch {
+    // Logging must never be the reason the app fails to start.
+  }
+  console.error(`[Unite Drive] ${message}`)
+}
+
+process.on('uncaughtException', (error) => {
+  logLine(`Uncaught exception: ${error?.stack || error?.message || error}`)
+  app.exit(1)
+})
+
+process.on('unhandledRejection', (reason) => {
+  logLine(`Unhandled rejection: ${reason?.stack || reason?.message || reason}`)
+})
+
 let mainWindow
 let tray
 let isQuitting = false
@@ -37,6 +64,8 @@ const driveProviders = new Map()
 
 const hasSingleInstanceLock = app.requestSingleInstanceLock()
 if (!hasSingleInstanceLock) {
+  // Another instance owns the lock and is responsible for showing itself.
+  logLine('Another Unite Drive instance is already running; exiting.')
   app.quit()
 } else {
   app.on('second-instance', () => showWindow())
@@ -48,8 +77,16 @@ function showWindow() {
     return
   }
   if (mainWindow.isMinimized()) mainWindow.restore()
-  mainWindow.show()
-  mainWindow.focus()
+  if (mainWindow.webContents && mainWindow.webContents.isLoading && mainWindow.webContents.isLoading()) {
+    mainWindow.once('ready-to-show', () => {
+      if (!mainWindow || mainWindow.isDestroyed()) return
+      mainWindow.show()
+      mainWindow.focus()
+    })
+  } else {
+    mainWindow.show()
+    mainWindow.focus()
+  }
 }
 
 function toggleWindow() {
@@ -70,6 +107,7 @@ function createWindow() {
     backgroundColor: '#f5f6f2',
     title: 'Unite Drive',
     icon: path.join(__dirname, 'assets', process.platform === 'win32' ? 'app-icon.ico' : 'app-icon.png'),
+    show: false,
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
@@ -84,6 +122,25 @@ function createWindow() {
   } else {
     mainWindow.loadURL('http://127.0.0.1:5173')
   }
+
+  // A window created with `show: false` is only revealed when the renderer is
+  // ready. Cold starts previously never called show() at all, so a launch from
+  // the Start menu (or a login item) produced an invisible app. The login item
+  // passes `--hidden` so boot-time starts stay in the tray.
+  const showOnReady = () => {
+    if (isQuitting || !mainWindow || mainWindow.isDestroyed()) return
+    if (process.argv.includes('--hidden')) return
+    mainWindow.show()
+    mainWindow.focus()
+  }
+  mainWindow.once('ready-to-show', showOnReady)
+  mainWindow.webContents.once('did-finish-load', showOnReady)
+  mainWindow.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL) => {
+    logLine(`Renderer failed to load ${validatedURL} (${errorCode} ${errorDescription}).`)
+    // Show the window anyway: a visible blank window plus a log entry beats an
+    // invisible process the user has to hunt down and kill.
+    showOnReady()
+  })
 
   mainWindow.on('close', (event) => {
     if (isQuitting) return
@@ -734,7 +791,7 @@ ipcMain.handle('unite-drive:update-sync-settings', async (_event, patch) => {
   return settings
 })
 
-app.whenReady().then(() => {
+async function bootstrap() {
   if (!hasSingleInstanceLock) return
   // Keep the Windows taskbar identity consistent between dev and packaged builds,
   // so Windows uses the app's icon instead of falling back to electron.exe's.
@@ -753,7 +810,25 @@ app.whenReady().then(() => {
   createUpdateService()
   void configureSyncService().catch((error) => publishSyncStatus({ status: 'error', message: error.message, code: error.code }))
   app.on('activate', () => showWindow())
-})
+  logLine(`Started ${app.getVersion()} (packaged=${app.isPackaged}) using ${userData}`)
+}
+
+// Any failure while wiring the app up used to reject this promise silently,
+// leaving a process with no window and no tray icon. Surface it instead.
+app.whenReady()
+  .then(bootstrap)
+  .catch((error) => {
+    logLine(`Startup failed: ${error?.stack || error?.message || error}`)
+    try {
+      dialog.showErrorBox(
+        'Unite Drive could not start',
+        `${error?.message || error}\n\nThe full log is in ${path.join(app.getPath('userData'), 'unite-drive.log')}.`,
+      )
+    } catch {
+      // Dialogs can be unavailable during early startup; the log remains.
+    }
+    app.quit()
+  })
 
 function createGoogleProvider(accountId, email, auth, initialTokens) {
   let currentTokens = initialTokens
@@ -807,13 +882,17 @@ function broadcastSettings() {
 
 function applyLaunchAtLogin() {
   const { launchAtLogin } = settingsStore.load()
-  const options = app.isPackaged
-    ? { openAtLogin: launchAtLogin }
-    : { openAtLogin: launchAtLogin, path: process.execPath, args: [app.getAppPath()] }
+  if (!app.isPackaged) {
+    // Registering a dev build points the Run key at node_modules\electron with
+    // no Vite server behind it, so every reboot started a broken hidden app
+    // that held the single-instance lock. Only packaged builds may opt in.
+    logLine('Skipping launch-at-login registration: unpackaged build.')
+    return
+  }
   try {
-    app.setLoginItemSettings(options)
+    app.setLoginItemSettings({ openAtLogin: launchAtLogin, path: process.execPath, args: ['--hidden'] })
   } catch (error) {
-    console.error(`[Unite Drive] Could not update launch at login: ${error.message}`)
+    logLine(`Could not update launch at login: ${error.message}`)
   }
 }
 
@@ -938,13 +1017,18 @@ app.on('before-quit', (event) => {
   event.preventDefault()
   if (syncShutdownInProgress) return
   syncShutdownInProgress = true
-  void syncService.stop()
-    .catch((error) => console.error(`[Unite Drive] Could not stop sync cleanly on quit: ${error.message}`))
-    .finally(() => {
-      syncService = null
-      allowQuit = true
-      app.quit()
-    })
+  const drain = syncService.stop().catch((error) => logLine(`Could not stop sync cleanly on quit: ${error.message}`))
+  // Windows force-kills apps that linger during shutdown (HungAppTimeout, ~5s),
+  // so a stalled transfer must never hold the process open indefinitely.
+  const deadline = new Promise((resolve) => {
+    const timer = setTimeout(resolve, 4000)
+    timer.unref?.()
+  })
+  void Promise.race([drain, deadline]).finally(() => {
+    syncService = null
+    allowQuit = true
+    app.quit()
+  })
 })
 
 app.on('window-all-closed', () => {

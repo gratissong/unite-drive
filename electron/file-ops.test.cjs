@@ -59,6 +59,36 @@ test('scans nested files in stable order and ignores partial transfer artifacts'
   })
 })
 
+test('skips a file that disappears between listing and hashing', async () => {
+  await withRoot(async (root) => {
+    await fs.promises.writeFile(path.join(root, 'keep.txt'), 'keep')
+    const originalReaddir = fs.promises.readdir
+    let injected = false
+    fs.promises.readdir = async (target, options) => {
+      const entries = await originalReaddir(target, options)
+      if (!injected && path.resolve(target) === path.resolve(root)) {
+        injected = true
+        entries.push({
+          name: 'vanished.txt',
+          isFile: () => true,
+          isDirectory: () => false,
+          isSymbolicLink: () => false,
+        })
+      }
+      return entries
+    }
+    const originalWarn = console.warn
+    console.warn = () => {}
+    try {
+      const files = await scanSyncRoot(root)
+      assert.deepEqual(files.map((file) => file.relativePath), ['keep.txt'])
+    } finally {
+      fs.promises.readdir = originalReaddir
+      console.warn = originalWarn
+    }
+  })
+})
+
 test('rejects paths escaping the chosen root', () => {
   assert.throws(() => resolveSafePath('C:\\Sync', '../outside.txt'), /inside the sync root/)
   assert.throws(() => resolveSafePath('C:\\Sync', 'C:\\outside.txt'), /inside the sync root/)
