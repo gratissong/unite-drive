@@ -90,7 +90,13 @@ async function scanSyncRoot(rootPath) {
         try {
           results.push(await snapshotFile(root, relativePath))
         } catch (error) {
-          if (error.code !== 'FILE_CHANGED_DURING_READ') throw error
+          if (error.code === 'ENOENT') {
+            // File may have been deleted between directory listing and stat.
+            // Skip gracefully so deletion (e.g. dedupe cleanup) doesn't break the scan.
+            console.warn('Scan skipped missing file:', relativePath)
+          } else if (error.code !== 'FILE_CHANGED_DURING_READ') {
+            throw error
+          }
         }
       }
     }
